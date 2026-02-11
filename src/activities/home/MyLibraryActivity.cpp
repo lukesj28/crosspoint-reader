@@ -159,6 +159,33 @@ void MyLibraryActivity::loop() {
 
     if (basepath.back() != '/') basepath += "/";
     if (files[selectorIndex].back() == '/') {
+      // Check if this directory is a manga chapter (contains main_*.xtc)
+      std::string dirPath = basepath + files[selectorIndex];
+      std::string mainXtcPath;
+
+      auto dirRoot = Storage.open(dirPath.c_str());
+      if (dirRoot && dirRoot.isDirectory()) {
+        char entryName[256];
+        while (auto entry = dirRoot.openNextFile()) {
+          entry.getName(entryName, sizeof(entryName));
+          if (strncmp(entryName, "main_", 5) == 0 &&
+              StringUtils::checkFileExtension(std::string(entryName), ".xtc")) {
+            mainXtcPath = dirPath + entryName;
+            entry.close();
+            break;
+          }
+          entry.close();
+        }
+        dirRoot.close();
+      }
+
+      if (!mainXtcPath.empty()) {
+        // Manga chapter detected -- open directly
+        onSelectBook(mainXtcPath);
+        return;
+      }
+
+      // Normal directory navigation
       basepath += files[selectorIndex].substr(0, files[selectorIndex].length() - 1);
       loadFiles();
       selectorIndex = 0;

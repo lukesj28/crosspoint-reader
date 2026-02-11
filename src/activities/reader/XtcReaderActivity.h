@@ -30,14 +30,20 @@ class XtcReaderActivity final : public ActivityWithSubactivity {
   void renderPage();
   void saveProgress() const;
   void loadProgress();
+  bool isMangaChapter() const;
+  bool tryLoadAdjacentChapter(bool forward);
 
- public:
+  const std::function<void(bool advance)> onZoomFinished;
+
+public:
   explicit XtcReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::unique_ptr<Xtc> xtc,
-                             const std::function<void()>& onGoBack, const std::function<void()>& onGoHome)
+                             const std::function<void()>& onGoBack, const std::function<void()>& onGoHome,
+                             const std::function<void(bool advance)>& onZoomFinished = nullptr)
       : ActivityWithSubactivity("XtcReader", renderer, mappedInput),
         xtc(std::move(xtc)),
         onGoBack(onGoBack),
-        onGoHome(onGoHome) {}
+        onGoHome(onGoHome),
+        onZoomFinished(onZoomFinished) {}
   void onEnter() override;
   void onExit() override;
   void loop() override;

@@ -10,6 +10,7 @@
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
+#include <algorithm>
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
@@ -44,9 +45,22 @@ void XtcReaderActivity::onEnter() {
   loadProgress();
 
   // Save current XTC as last opened book and add to recent books
-  APP_STATE.openEpubPath = xtc->getPath();
-  APP_STATE.saveToFile();
-  RECENT_BOOKS.addBook(xtc->getPath(), xtc->getTitle(), xtc->getAuthor(), xtc->getThumbBmpPath());
+  if (!onZoomFinished) {
+    APP_STATE.openEpubPath = xtc->getPath();
+    APP_STATE.saveToFile();
+    if (isMangaChapter()) {
+      // Manga: use series folder as the recent book entry
+      std::string chapterDir =
+          xtc->getPath().substr(0, xtc->getPath().find_last_of('/'));
+      std::string seriesDir =
+          chapterDir.substr(0, chapterDir.find_last_of('/'));
+      std::string seriesName =
+          seriesDir.substr(seriesDir.find_last_of('/') + 1);
+      RECENT_BOOKS.addBook(seriesDir, seriesName, "", xtc->getThumbBmpPath());
+    } else {
+      RECENT_BOOKS.addBook(xtc->getPath(), xtc->getTitle(), xtc->getAuthor(), xtc->getThumbBmpPath());
+    }
+  }
 
   // Trigger first update
   updateRequired = true;
@@ -63,13 +77,18 @@ void XtcReaderActivity::onExit() {
   ActivityWithSubactivity::onExit();
 
   // Wait until not rendering to delete task
-  xSemaphoreTake(renderingMutex, portMAX_DELAY);
+  if (renderingMutex) {
+    xSemaphoreTake(renderingMutex, portMAX_DELAY);
+  }
   if (displayTaskHandle) {
     vTaskDelete(displayTaskHandle);
     displayTaskHandle = nullptr;
   }
-  vSemaphoreDelete(renderingMutex);
-  renderingMutex = nullptr;
+  if (renderingMutex) {
+    vSemaphoreDelete(renderingMutex);
+    renderingMutex = nullptr;
+  }
+
   APP_STATE.readerActivityLoadCount = 0;
   APP_STATE.saveToFile();
   xtc.reset();
@@ -84,6 +103,51 @@ void XtcReaderActivity::loop() {
 
   // Enter chapter selection activity
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    // If we are in Zoom mode (onZoomFinished is set), Confirm acts as "Exit
+    // Zoom"
+    if (onZoomFinished) {
+      onZoomFinished(true); // Advance to next page
+      return;
+    }
+
+    // Check for Zoom file (Manga mode)
+    // Structure: .../0001/main_0001.xtc -> .../0001/zoom_0001/0001_{page+1}.xtc
+    std::string currentPath = xtc->getPath();
+    std::string dirPath = currentPath.substr(0, currentPath.find_last_of('/'));
+    std::string chapterName = dirPath.substr(dirPath.find_last_of('/') + 1);
+
+    // Construct zoom path: dir/zoom_CHAPTER/CHAPTER_{page+1}.xtc
+    std::string zoomPath = dirPath + "/zoom_" + chapterName + "/" +
+                           chapterName + "_" + std::to_string(currentPage + 1) +
+                           ".xtc";
+
+    if (Storage.exists(zoomPath.c_str())) {
+      // Manga zoom -- open zoomed reader
+      auto zoomXtc = std::unique_ptr<Xtc>(new Xtc(zoomPath, "/.crosspoint"));
+      if (zoomXtc->load()) {
+        xSemaphoreTake(renderingMutex, portMAX_DELAY);
+        enterNewActivity(new XtcReaderActivity(
+            this->renderer, this->mappedInput, std::move(zoomXtc),
+            [this] {
+              exitActivity();
+              updateRequired = true;
+            },
+            [this] { onGoHome(); },
+            [this](bool advance) {
+              exitActivity();
+              if (advance) {
+                if (currentPage < xtc->getPageCount() - 1) {
+                  currentPage++;
+                }
+              }
+              updateRequired = true;
+            }));
+        xSemaphoreGive(renderingMutex);
+        return;
+      }
+    }
+
+    // Fall back to chapter selection if available
     if (xtc && xtc->hasChapters() && !xtc->getChapters().empty()) {
       xSemaphoreTake(renderingMutex, portMAX_DELAY);
       exitActivity();
@@ -110,23 +174,27 @@ void XtcReaderActivity::loop() {
 
   // Short press BACK goes directly to home
   if (mappedInput.wasReleased(MappedInputManager::Button::Back) && mappedInput.getHeldTime() < goHomeMs) {
-    onGoHome();
+    if (onZoomFinished) {
+      onGoBack();
+    } else {
+      onGoHome();
+    }
     return;
   }
 
   // When long-press chapter skip is disabled, turn pages on press instead of release.
   const bool usePressForPageTurn = !SETTINGS.longPressChapterSkip;
   const bool prevTriggered = usePressForPageTurn ? (mappedInput.wasPressed(MappedInputManager::Button::PageBack) ||
-                                                    mappedInput.wasPressed(MappedInputManager::Button::Left))
-                                                 : (mappedInput.wasReleased(MappedInputManager::Button::PageBack) ||
-                                                    mappedInput.wasReleased(MappedInputManager::Button::Left));
+             mappedInput.wasPressed(MappedInputManager::Button::Left))
+          : (mappedInput.wasReleased(MappedInputManager::Button::PageBack) ||
+             mappedInput.wasReleased(MappedInputManager::Button::Left));
   const bool powerPageTurn = SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::PAGE_TURN &&
-                             mappedInput.wasReleased(MappedInputManager::Button::Power);
+      mappedInput.wasReleased(MappedInputManager::Button::Power);
   const bool nextTriggered = usePressForPageTurn
                                  ? (mappedInput.wasPressed(MappedInputManager::Button::PageForward) || powerPageTurn ||
-                                    mappedInput.wasPressed(MappedInputManager::Button::Right))
+             mappedInput.wasPressed(MappedInputManager::Button::Right))
                                  : (mappedInput.wasReleased(MappedInputManager::Button::PageForward) || powerPageTurn ||
-                                    mappedInput.wasReleased(MappedInputManager::Button::Right));
+             mappedInput.wasReleased(MappedInputManager::Button::Right));
 
   if (!prevTriggered && !nextTriggered) {
     return;
@@ -134,6 +202,9 @@ void XtcReaderActivity::loop() {
 
   // Handle end of book
   if (currentPage >= xtc->getPageCount()) {
+    if (isMangaChapter() && tryLoadAdjacentChapter(true)) {
+      return;
+    }
     currentPage = xtc->getPageCount() - 1;
     updateRequired = true;
     return;
@@ -143,6 +214,10 @@ void XtcReaderActivity::loop() {
   const int skipAmount = skipPages ? 10 : 1;
 
   if (prevTriggered) {
+    if (onZoomFinished && currentPage == 0) {
+      onZoomFinished(false); // Go back from first zoom page
+      return;
+    }
     if (currentPage >= static_cast<uint32_t>(skipAmount)) {
       currentPage -= skipAmount;
     } else {
@@ -150,8 +225,15 @@ void XtcReaderActivity::loop() {
     }
     updateRequired = true;
   } else if (nextTriggered) {
+    if (onZoomFinished && currentPage >= xtc->getPageCount() - 1) {
+      onZoomFinished(true); // Advance past last zoom page
+      return;
+    }
     currentPage += skipAmount;
     if (currentPage >= xtc->getPageCount()) {
+      if (isMangaChapter() && tryLoadAdjacentChapter(true)) {
+        return;
+      }
       currentPage = xtc->getPageCount();  // Allow showing "End of book"
     }
     updateRequired = true;
@@ -370,7 +452,131 @@ void XtcReaderActivity::renderPage() {
                 bitDepth);
 }
 
+bool XtcReaderActivity::isMangaChapter() const {
+  if (!xtc)
+    return false;
+  std::string path = xtc->getPath();
+  std::string filename = path.substr(path.find_last_of('/') + 1);
+  return filename.find("main_") == 0;
+}
+
+bool XtcReaderActivity::tryLoadAdjacentChapter(bool forward) {
+  if (!xtc)
+    return false;
+
+  std::string currentPath = xtc->getPath();
+  std::string chapterDir = currentPath.substr(0, currentPath.find_last_of('/'));
+  std::string parentDir = chapterDir.substr(0, chapterDir.find_last_of('/'));
+  std::string currentChapterName =
+      chapterDir.substr(chapterDir.find_last_of('/') + 1);
+
+  // List sibling chapter directories
+  auto root = Storage.open(parentDir.c_str());
+  if (!root || !root.isDirectory()) {
+    if (root)
+      root.close();
+    return false;
+  }
+
+  std::vector<std::string> chapters;
+  char name[256];
+  root.rewindDirectory();
+  for (auto entry = root.openNextFile(); entry; entry = root.openNextFile()) {
+    entry.getName(name, sizeof(name));
+    if (entry.isDirectory() && name[0] != '.') {
+      chapters.emplace_back(name);
+    }
+    entry.close();
+  }
+  root.close();
+
+  std::sort(chapters.begin(), chapters.end());
+
+  // Find current chapter and get adjacent
+  for (size_t i = 0; i < chapters.size(); i++) {
+    if (chapters[i] != currentChapterName)
+      continue;
+
+    size_t targetIdx;
+    if (forward) {
+      if (i + 1 >= chapters.size())
+        return false;
+      targetIdx = i + 1;
+    } else {
+      if (i == 0)
+        return false;
+      targetIdx = i - 1;
+    }
+
+    // Find main_*.xtc in target chapter directory
+    std::string targetDir = parentDir + "/" + chapters[targetIdx];
+    auto targetRoot = Storage.open(targetDir.c_str());
+    if (!targetRoot || !targetRoot.isDirectory()) {
+      if (targetRoot)
+        targetRoot.close();
+      return false;
+    }
+
+    std::string mainXtcPath;
+    char entryName[256];
+    targetRoot.rewindDirectory();
+    for (auto entry = targetRoot.openNextFile(); entry;
+         entry = targetRoot.openNextFile()) {
+      entry.getName(entryName, sizeof(entryName));
+      std::string fname(entryName);
+      if (fname.find("main_") == 0 && fname.size() > 4 &&
+          fname.substr(fname.size() - 4) == ".xtc") {
+        mainXtcPath = targetDir + "/" + fname;
+        entry.close();
+        break;
+      }
+      entry.close();
+    }
+    targetRoot.close();
+
+    if (mainXtcPath.empty())
+      return false;
+
+    // Load the new chapter
+    auto newXtc = std::shared_ptr<Xtc>(new Xtc(mainXtcPath, "/.crosspoint"));
+    if (!newXtc->load())
+      return false;
+
+    Serial.printf("[%lu] [XTR] Advancing to %s chapter: %s\n", millis(),
+                  forward ? "next" : "previous", mainXtcPath.c_str());
+
+    // Swap to new chapter
+    xtc = newXtc;
+    xtc->setupCacheDir();
+    currentPage = forward ? 0 : xtc->getPageCount() - 1;
+
+    // Update app state
+    APP_STATE.openEpubPath = xtc->getPath();
+    APP_STATE.saveToFile();
+    if (isMangaChapter()) {
+      // Manga: use series folder as the recent book entry
+      std::string chapterDir =
+          xtc->getPath().substr(0, xtc->getPath().find_last_of('/'));
+      std::string seriesDir =
+          chapterDir.substr(0, chapterDir.find_last_of('/'));
+      std::string seriesName =
+          seriesDir.substr(seriesDir.find_last_of('/') + 1);
+      RECENT_BOOKS.addBook(seriesDir, seriesName, "", xtc->getThumbBmpPath());
+    } else {
+      RECENT_BOOKS.addBook(xtc->getPath(), xtc->getTitle(), xtc->getAuthor(),
+                           xtc->getThumbBmpPath());
+    }
+
+    updateRequired = true;
+    return true;
+  }
+
+  return false;
+}
+
 void XtcReaderActivity::saveProgress() const {
+  if (onZoomFinished) return;
+
   FsFile f;
   if (Storage.openFileForWrite("XTR", xtc->getCachePath() + "/progress.bin", f)) {
     uint8_t data[4];
